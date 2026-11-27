@@ -434,6 +434,11 @@ def _on_auto_aspect(state: LumagenState, fields: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+# A Radiance power change outlasts the 30s idle probe. Hold the only TCP
+# session until the processor answers or this limit passes.
+BOOT_HOLD_S = 120.0
+
+
 class LumagenClient:
     """Async TCP client for a Lumagen Radiance Pro."""
 
@@ -459,6 +464,8 @@ class LumagenClient:
         for code in ("S1A", "S1B", "S1C", "S1D", "S11", "S12", "S13"):
             self._handlers[code] = self._on_label
         self._last_power: bool | None = None
+        self._boot_until: float = 0.0
+        self._hold_goal: bool | None = None
         self._power_on_task: asyncio.Task[None] | None = None
         self._state_waiters: list[
             tuple[asyncio.Event, Callable[[LumagenState], bool]]
@@ -656,9 +663,18 @@ class LumagenClient:
             except asyncio.CancelledError:
                 return
             if self._last_recv == before:
+                if not self._missed_probe_reconnects():
+                    _LOGGER.info(
+                        "Keepalive unanswered during power change — holding the session"
+                    )
+                    continue
                 _LOGGER.warning("Keepalive timeout — reconnecting")
                 await self._on_disconnect()
                 return
+
+    def _missed_probe_reconnects(self) -> bool:
+        """A missed probe reconnects only after the power-change hold expires."""
+        return time.monotonic() >= self._boot_until
 
     # -- Sending ------------------------------------------------------------
 
@@ -669,8 +685,7 @@ class LumagenClient:
     async def _send_command(self, cmd: str) -> None:
         """Send a raw ASCII command string to the device (no framing)."""
         if not self._writer:
-            _LOGGER.warning("Cannot send — not connected")
-            return
+            raise ConnectionError("Lumagen TCP writer is not connected")
         async with self._write_lock:
             try:
                 _LOGGER.debug("send: %s", cmd)
@@ -683,6 +698,9 @@ class LumagenClient:
     def _notify_listeners(self) -> None:
         """Notify state-change callback and wake any wait_for waiters."""
         power = self.state.power
+        if self._hold_goal is not None and power is self._hold_goal:
+            self._boot_until = 0.0
+            self._hold_goal = None
         if power and not self._last_power:
             # None → True: first connect, device already on — query immediately
             # False → True: device just powered on — wait 10s to settle
@@ -882,12 +900,19 @@ class LumagenClient:
 
     # -- Convenience commands -----------------------------------------------
 
+    def _hold_for_power(self, goal: bool) -> None:
+        """Keep the socket up until power matches goal or the hold expires."""
+        self._hold_goal = goal
+        self._boot_until = time.monotonic() + BOOT_HOLD_S
+
     async def power_on(self) -> None:
-        """Power on the device."""
+        """Power on the device and hold the socket until it answers."""
+        self._hold_for_power(True)
         await self._send_command("%")
 
     async def power_off(self) -> None:
-        """Power off (standby)."""
+        """Power off (standby) and hold the socket until it answers."""
+        self._hold_for_power(False)
         await self._send_command("$")
 
     async def select_input(self, number: int) -> None:

@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 
 import pytest
 
 from custom_components.lumagen.client import (
+    BOOT_HOLD_S,
     REMOTE_COMMANDS,
     LumagenClient,
     LumagenState,
@@ -753,3 +755,57 @@ class TestQueryConfig:
         await asyncio.gather(client.query_config(), _deliver_identity())
 
         assert notified
+
+
+class _Writer:
+    def __init__(self) -> None:
+        self.buf = b""
+
+    def write(self, data: bytes) -> None:
+        self.buf += data
+
+    async def drain(self) -> None:
+        return None
+
+
+class TestPowerSession:
+    @pytest.mark.anyio
+    async def test_power_commands_raise_when_disconnected(self):
+        client = _make_client()
+        with pytest.raises(ConnectionError):
+            await client.power_on()
+        assert client._hold_goal is True
+        client._writer = None
+        with pytest.raises(ConnectionError):
+            await client.power_off()
+        assert client._hold_goal is False
+
+    @pytest.mark.anyio
+    async def test_power_commands_send_the_remote_bytes(self):
+        client = _make_client()
+        writer = _Writer()
+        client._writer = writer  # type: ignore[assignment]
+        await client.power_on()
+        await client.power_off()
+        assert writer.buf == b"%$"
+        assert client._hold_goal is False
+        assert client._boot_until > time.monotonic()
+
+    def test_missed_probe_holds_during_power_change(self):
+        client = _make_client()
+        client._boot_until = time.monotonic() + BOOT_HOLD_S
+        assert client._missed_probe_reconnects() is False
+        client._boot_until = 0.0
+        assert client._missed_probe_reconnects() is True
+
+    def test_hold_clears_only_when_power_matches_the_goal(self):
+        client = _make_client()
+        client._hold_for_power(False)
+        client._last_power = True
+        client.state.power = True
+        client._notify_listeners()
+        assert client._hold_goal is False
+        client.state.power = False
+        client._notify_listeners()
+        assert client._hold_goal is None
+        assert client._boot_until == 0.0

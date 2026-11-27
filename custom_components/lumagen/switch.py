@@ -96,26 +96,30 @@ class LumagenSwitchEntity(LumagenEntity, SwitchEntity):
         self._optimistic_state = None
         super()._handle_coordinator_update()
 
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        self._optimistic_state = True
-        self._attr_is_on = True
-        self.async_write_ha_state()
+    def _writes_optimistic_state(self) -> bool:
+        """Power stays unknown until the processor answers. Other switches may not."""
+        return self.entity_description.key != "power"
+
+    async def _turn(self, is_on: bool) -> None:
+        if self._writes_optimistic_state():
+            self._optimistic_state = is_on
+            self._attr_is_on = is_on
+            self.async_write_ha_state()
+        command = (
+            self.entity_description.turn_on_fn
+            if is_on
+            else self.entity_description.turn_off_fn
+        )
         try:
-            await self.entity_description.turn_on_fn(self.coordinator)
+            await command(self.coordinator)
         except Exception:
             self._optimistic_state = None
             self._update_attrs()
             self.async_write_ha_state()
             raise
 
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._turn(True)
+
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self._optimistic_state = False
-        self._attr_is_on = False
-        self.async_write_ha_state()
-        try:
-            await self.entity_description.turn_off_fn(self.coordinator)
-        except Exception:
-            self._optimistic_state = None
-            self._update_attrs()
-            self.async_write_ha_state()
-            raise
+        await self._turn(False)
