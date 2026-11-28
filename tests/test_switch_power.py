@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from custom_components.lumagen.client import LumagenState
 from custom_components.lumagen.switch import SWITCH_ENTITIES, LumagenSwitchEntity
 
 
-def _entity(key: str) -> LumagenSwitchEntity:
+def _entity(key: str, *, state: LumagenState | None = None) -> LumagenSwitchEntity:
     desc = next(item for item in SWITCH_ENTITIES if item.key == key)
     entity = LumagenSwitchEntity.__new__(LumagenSwitchEntity)
     entity.entity_description = desc
     entity._optimistic_state = None
     entity._attr_is_on = None
-    entity.coordinator = None
+    entity._attr_available = False
+    entity.coordinator = SimpleNamespace(
+        last_update_success=True,
+        data=state if state is not None else LumagenState(),
+    )  # type: ignore[assignment]
     entity.writes: list[bool | None] = []
 
     def _write() -> None:
@@ -23,6 +29,36 @@ def _entity(key: str) -> LumagenSwitchEntity:
 
     entity.async_write_ha_state = _write  # type: ignore[method-assign]
     return entity
+
+
+class TestPowerSwitchAvailability:
+    def test_power_is_unavailable_when_connected_without_power_reply(self):
+        state = LumagenState(connected=True, power=None)
+        entity = _entity("power", state=state)
+        entity._update_attrs()
+        assert entity.available is False
+
+    def test_power_is_unavailable_when_disconnected(self):
+        state = LumagenState(connected=False, power=False)
+        entity = _entity("power", state=state)
+        entity._update_attrs()
+        assert entity.available is False
+
+    def test_power_moves_to_off_or_on_after_real_power_reply(self):
+        state = LumagenState(connected=True, power=False)
+        entity = _entity("power", state=state)
+        entity._update_attrs()
+        assert entity.available is True
+        assert entity.is_on is False
+
+        state.power = True
+        entity._update_attrs()
+        assert entity.available is True
+        assert entity.is_on is True
+
+    def test_power_docstring_does_not_claim_unknown_until_answer(self):
+        doc = LumagenSwitchEntity._writes_optimistic_state.__doc__ or ""
+        assert "unknown" not in doc.lower()
 
 
 class TestPowerSwitch:

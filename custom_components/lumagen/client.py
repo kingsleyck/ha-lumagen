@@ -434,9 +434,11 @@ def _on_auto_aspect(state: LumagenState, fields: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-# A Radiance power change outlasts the 30s idle probe. Hold the only TCP
-# session until the processor answers or this limit passes.
-BOOT_HOLD_S = 120.0
+HANDSHAKE_TIMEOUT_S = 5.0
+RECONNECT_INITIAL_DELAY_S = 3.0
+RECONNECT_MAX_DELAY_S = 30.0
+KEEPALIVE_INTERVAL_S = 30.0
+KEEPALIVE_PROBE_TIMEOUT_S = 5.0
 
 
 class LumagenClient:
@@ -455,7 +457,15 @@ class LumagenClient:
         self._reconnect_task: asyncio.Task[None] | None = None
         self._running = False
         self._disconnecting = False
+        self._handshaking = False
+        self._conn_id = 0
+        self._read_ended: asyncio.Event | None = None
         self._last_recv: float = 0.0
+        self._handshake_timeout: float = HANDSHAKE_TIMEOUT_S
+        self._reconnect_initial_delay: float = RECONNECT_INITIAL_DELAY_S
+        self._reconnect_max_delay: float = RECONNECT_MAX_DELAY_S
+        self._keepalive_interval: float = KEEPALIVE_INTERVAL_S
+        self._keepalive_probe_timeout: float = KEEPALIVE_PROBE_TIMEOUT_S
         self._write_lock = asyncio.Lock()
         self._label_lock = asyncio.Lock()
         self._pending_label_event: asyncio.Event | None = None
@@ -464,8 +474,6 @@ class LumagenClient:
         for code in ("S1A", "S1B", "S1C", "S1D", "S11", "S12", "S13"):
             self._handlers[code] = self._on_label
         self._last_power: bool | None = None
-        self._boot_until: float = 0.0
-        self._hold_goal: bool | None = None
         self._power_on_task: asyncio.Task[None] | None = None
         self._state_waiters: list[
             tuple[asyncio.Event, Callable[[LumagenState], bool]]
@@ -486,30 +494,57 @@ class LumagenClient:
     async def disconnect(self) -> None:
         """Shut down cleanly."""
         self._running = False
+        self._handshaking = False
+        if self._reconnect_task and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._reconnect_task
+        self._reconnect_task = None
+        await self._teardown_transport()
+        self.state.connected = False
+        self.state.power = None
+        self._last_power = None
+
+    async def _teardown_transport(self) -> None:
+        """Cancel connection tasks once and wait for the TCP writer to close."""
+        self._conn_id += 1
+        current = asyncio.current_task()
         tasks = [
             t
             for t in (
-                self._reconnect_task,
                 self._keepalive_task,
                 self._read_task,
                 self._power_on_task,
             )
-            if t and not t.done()
+            if t and t is not current and not t.done()
         ]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self._writer:
-            with suppress(Exception):
-                self._writer.close()
-                await self._writer.wait_closed()
+        if self._read_task is not current:
+            self._read_task = None
+        if self._keepalive_task is not current:
+            self._keepalive_task = None
+        if self._power_on_task is not current:
+            self._power_on_task = None
+        writer = self._writer
         self._reader = None
         self._writer = None
-        self.state.connected = False
+        if writer:
+            with suppress(Exception):
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
 
-    async def _open_connection(self) -> None:
-        """Open TCP socket and spin up read + keepalive tasks."""
+    def _wake_waiters(self) -> None:
+        """Wake any wait_for predicates now satisfied by current state."""
+        if self._state_waiters:
+            for event, predicate in self._state_waiters:
+                if predicate(self.state):
+                    event.set()
+
+    async def _open_connection(self, *, reconnecting: bool = False) -> bool:
+        """Open TCP socket, confirm power via ZQS02, then mark connected."""
         try:
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(self._host, self._port),
@@ -518,141 +553,242 @@ class LumagenClient:
         except (TimeoutError, OSError) as err:
             _LOGGER.error("Failed to connect to %s:%s: %s", self._host, self._port, err)
             self.state.connected = False
-            if self._on_connection_changed:
+            self.state.power = None
+            if not reconnecting and self._on_connection_changed:
                 self._on_connection_changed(False)
-            return
+            return False
+
+        self._conn_id += 1
+        conn_id = self._conn_id
+        self._running = True
+        self._handshaking = True
+        self.state.power = None
+        self.state.connected = False
+        self._last_recv = 0.0
+        self._read_ended = asyncio.Event()
+        self._read_task = asyncio.create_task(self._read_loop(conn_id))
+
+        try:
+            await self._send_command("ZQS02")
+        except (OSError, ConnectionError) as err:
+            _LOGGER.warning(
+                "Disconnected from %s:%s during handshake (write error: %s)",
+                self._host,
+                self._port,
+                err,
+            )
+            self._handshaking = False
+            await self._teardown_transport()
+            self.state.connected = False
+            self.state.power = None
+            if not reconnecting:
+                self._running = False
+                if self._on_connection_changed:
+                    self._on_connection_changed(False)
+            return False
+
+        power_wait = asyncio.create_task(
+            self.wait_for(
+                lambda s: s.power is not None,
+                timeout=self._handshake_timeout,
+            )
+        )
+        eof_wait = asyncio.create_task(self._read_ended.wait())
+        done, pending = await asyncio.wait(
+            {power_wait, eof_wait},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        got_power = (
+            power_wait in done
+            and not power_wait.cancelled()
+            and power_wait.result()
+        )
+        self._handshaking = False
+
+        if not got_power:
+            if not self._read_ended.is_set():
+                _LOGGER.warning(
+                    "Handshake timeout on %s:%s — no power reply to ZQS02",
+                    self._host,
+                    self._port,
+                )
+            await self._teardown_transport()
+            self.state.connected = False
+            self.state.power = None
+            if not reconnecting:
+                self._running = False
+                if self._on_connection_changed:
+                    self._on_connection_changed(False)
+            return False
 
         _LOGGER.info("Connected to %s:%s", self._host, self._port)
-        self._running = True
-        self.state.power = None
         self.state.connected = True
-        self._read_task = asyncio.create_task(self._read_loop())
-        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop(conn_id))
 
         if self._on_connection_changed:
             self._on_connection_changed(True)
+        self._wake_waiters()
+        return True
 
-    async def _on_disconnect(self) -> None:
-        """Tear down current connection and start reconnect loop."""
+    async def _on_disconnect(
+        self,
+        reason: str = "disconnected",
+        *,
+        conn_id: int | None = None,
+    ) -> None:
+        """Tear down current connection once and start reconnect loop."""
         if not self._running or self._disconnecting:
             return
-        _LOGGER.info("Disconnected from %s:%s", self._host, self._port)
+        if conn_id is not None and conn_id != self._conn_id:
+            return
+        _LOGGER.warning(
+            "Disconnected from %s:%s (%s)", self._host, self._port, reason
+        )
         self._disconnecting = True
+        self._handshaking = False
 
-        # Cancel any in-progress reconnect before starting a new one
-        if self._reconnect_task and not self._reconnect_task.done():
+        current = asyncio.current_task()
+        if (
+            self._reconnect_task
+            and self._reconnect_task is not current
+            and not self._reconnect_task.done()
+        ):
             self._reconnect_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._reconnect_task
+            self._reconnect_task = None
 
-        if self._keepalive_task and not self._keepalive_task.done():
-            self._keepalive_task.cancel()
-        if self._writer:
-            with suppress(Exception):
-                self._writer.close()
-        self._reader = None
-        self._writer = None
+        await self._teardown_transport()
 
         was_connected = self.state.connected
         self.state.connected = False
+        self.state.power = None
+        self._last_power = None
 
         if was_connected:
             if self._on_connection_changed:
                 self._on_connection_changed(False)
             self._notify_listeners()
 
-        # Start reconnect
         self._disconnecting = False
-        self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+        if self._running:
+            self._reconnect_task = asyncio.create_task(self._reconnect_loop())
 
     async def _reconnect_loop(self) -> None:
-        """Retry the TCP connection with exponential backoff (1s → 30s max)."""
-        delay = 1.0
+        """Wait for bridge release, then retry with exponential backoff."""
+        delay = self._reconnect_initial_delay
         while self._running:
             _LOGGER.info(
-                "Attempting reconnect to %s:%s in %.0fs", self._host, self._port, delay
+                "Attempting reconnect to %s:%s in %.1fs",
+                self._host,
+                self._port,
+                delay,
             )
             await asyncio.sleep(delay)
             if not self._running:
                 return
-            await self._open_connection()
-            if self.state.connected:
+            if await self._open_connection(reconnecting=True):
                 _LOGGER.info("Reconnected to %s:%s", self._host, self._port)
-                await self.query_runtime()
                 return
-            delay = min(delay * 2, 30.0)
+            delay = min(delay * 2, self._reconnect_max_delay)
 
     # -- Read loop ----------------------------------------------------------
 
-    async def _read_loop(self) -> None:
+    async def _read_loop(self, conn_id: int) -> None:
         """Read lines from the device and dispatch to handlers."""
-        while self._running and self._reader:
+        reason = "TCP EOF"
+        while self._running and self._reader and self._conn_id == conn_id:
             try:
                 line = await self._reader.readline()
                 if not line:  # EOF
+                    reason = "TCP EOF"
                     break
                 text = line.decode("ascii", errors="ignore").strip()
                 if text:
-                    self._last_recv = time.monotonic()
                     _LOGGER.debug("recv: %s", text)
-                    self._on_readline(text)
+                    if self._on_readline(text):
+                        self._last_recv = time.monotonic()
             except asyncio.CancelledError:
                 return
-            except (OSError, ConnectionError):
+            except (OSError, ConnectionError) as err:
+                reason = f"read error: {err}"
                 break
             except Exception:
                 _LOGGER.exception("Read loop error")
+                reason = "read loop error"
                 break
 
-        if self._running:
-            await self._on_disconnect()
+        if self._handshaking and self._conn_id == conn_id:
+            _LOGGER.warning(
+                "Disconnected from %s:%s during handshake (%s)",
+                self._host,
+                self._port,
+                reason,
+            )
+            if self._read_ended:
+                self._read_ended.set()
+            return
 
-    def _on_readline(self, line: str) -> None:
-        """Parse a single line from the TCP stream."""
+        if self._running and self._conn_id == conn_id:
+            await self._on_disconnect(reason, conn_id=conn_id)
+
+    def _on_readline(self, line: str) -> bool:
+        """Parse a single line from the TCP stream.
+
+        Returns True only when a recognized Lumagen frame was parsed.
+        """
         # Special power messages
         if "Power-up complete" in line:
             self.state.power = True
             self._notify_listeners()
-            return
+            return True
         if "POWER OFF" in line:
             self.state.power = False
             self._notify_listeners()
-            return
+            return True
 
         # Response: !<code>,<fields>
         match = _RESPONSE_RE.search(line)
         if not match:
-            return
+            return False
 
         name, fields = match.groups()
+        if name == "S00":
+            return True
         if name not in self._handlers:
-            return
+            return False
 
         try:
             self._handlers[name](self.state, fields.split(","))
         except Exception:
             _LOGGER.exception("Error in handler for %s", name)
-        else:
-            self._notify_listeners()
+            return False
+        self._notify_listeners()
+        return True
 
     # -- Keepalive ----------------------------------------------------------
 
-    async def _keepalive_loop(self) -> None:
-        """Probe connection after 30 s of idle.
+    async def _keepalive_loop(self, conn_id: int) -> None:
+        """Probe connection after idle interval.
 
         Uses query_runtime which pipelines ZQI25+ZQI54 when the device
         is on and sends ZQS02 when off.
         """
-        interval = 30
-        probe_timeout = 5
-        while self._running:
+        interval = self._keepalive_interval
+        probe_timeout = self._keepalive_probe_timeout
+        while self._running and self._conn_id == conn_id:
             try:
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
                 return
-            if not self._running:
+            if not self._running or self._conn_id != conn_id:
                 return
-            # If we received data recently, no probe needed
+            # If we received a parsed Lumagen frame recently, no probe needed
             idle = time.monotonic() - self._last_recv
             if idle < interval:
                 continue
@@ -662,19 +798,14 @@ class LumagenClient:
                 await asyncio.sleep(probe_timeout)
             except asyncio.CancelledError:
                 return
-            if self._last_recv == before:
-                if not self._missed_probe_reconnects():
-                    _LOGGER.info(
-                        "Keepalive unanswered during power change — holding the session"
-                    )
-                    continue
-                _LOGGER.warning("Keepalive timeout — reconnecting")
-                await self._on_disconnect()
+            except (OSError, ConnectionError):
                 return
-
-    def _missed_probe_reconnects(self) -> bool:
-        """A missed probe reconnects only after the power-change hold expires."""
-        return time.monotonic() >= self._boot_until
+            if self._conn_id != conn_id:
+                return
+            if self._last_recv == before:
+                _LOGGER.warning("Keepalive timeout — reconnecting")
+                await self._on_disconnect("keepalive timeout", conn_id=conn_id)
+                return
 
     # -- Sending ------------------------------------------------------------
 
@@ -686,21 +817,23 @@ class LumagenClient:
         """Send a raw ASCII command string to the device (no framing)."""
         if not self._writer:
             raise ConnectionError("Lumagen TCP writer is not connected")
+        conn_id = self._conn_id
         async with self._write_lock:
+            if not self._writer:
+                raise ConnectionError("Lumagen TCP writer is not connected")
             try:
                 _LOGGER.debug("send: %s", cmd)
                 self._writer.write(cmd.encode("ascii"))
                 await self._writer.drain()
             except (OSError, ConnectionError) as err:
-                _LOGGER.error("Send error: %s", err)
-                await self._on_disconnect()
+                _LOGGER.error("Write error: %s", err)
+                if not self._handshaking:
+                    await self._on_disconnect("write error", conn_id=conn_id)
+                raise
 
     def _notify_listeners(self) -> None:
         """Notify state-change callback and wake any wait_for waiters."""
         power = self.state.power
-        if self._hold_goal is not None and power is self._hold_goal:
-            self._boot_until = 0.0
-            self._hold_goal = None
         if power and not self._last_power:
             # None → True: first connect, device already on — query immediately
             # False → True: device just powered on — wait 10s to settle
@@ -710,10 +843,7 @@ class LumagenClient:
 
         if self._on_state_changed:
             self._on_state_changed()
-        if self._state_waiters:
-            for event, predicate in self._state_waiters:
-                if predicate(self.state):
-                    event.set()
+        self._wake_waiters()
 
     def _schedule_power_on_refresh(self, *, delay: bool = True) -> None:
         """Schedule a runtime state refresh after discovering device is on.
@@ -900,19 +1030,12 @@ class LumagenClient:
 
     # -- Convenience commands -----------------------------------------------
 
-    def _hold_for_power(self, goal: bool) -> None:
-        """Keep the socket up until power matches goal or the hold expires."""
-        self._hold_goal = goal
-        self._boot_until = time.monotonic() + BOOT_HOLD_S
-
     async def power_on(self) -> None:
-        """Power on the device and hold the socket until it answers."""
-        self._hold_for_power(True)
+        """Power on the device."""
         await self._send_command("%")
 
     async def power_off(self) -> None:
-        """Power off (standby) and hold the socket until it answers."""
-        self._hold_for_power(False)
+        """Power off (standby)."""
         await self._send_command("$")
 
     async def select_input(self, number: int) -> None:

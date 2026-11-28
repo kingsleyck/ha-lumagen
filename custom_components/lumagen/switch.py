@@ -85,7 +85,12 @@ class LumagenSwitchEntity(LumagenEntity, SwitchEntity):
         data = self.coordinator.data
         if self.entity_description.available_in_standby:
             self._attr_available = (
-                self.coordinator.last_update_success and data.connected
+                self.coordinator.last_update_success
+                and data.connected
+                and (
+                    self.entity_description.key != "power"
+                    or data.power is not None
+                )
             )
         if self._optimistic_state is not None:
             self._attr_is_on = self._optimistic_state
@@ -97,7 +102,7 @@ class LumagenSwitchEntity(LumagenEntity, SwitchEntity):
         super()._handle_coordinator_update()
 
     def _writes_optimistic_state(self) -> bool:
-        """Power stays unknown until the processor answers. Other switches may not."""
+        """Power follows confirmed processor frames; other switches are optimistic."""
         return self.entity_description.key != "power"
 
     async def _turn(self, is_on: bool) -> None:

@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 
 import pytest
 
+import custom_components.lumagen.client as client_mod
 from custom_components.lumagen.client import (
-    BOOT_HOLD_S,
+    HANDSHAKE_TIMEOUT_S,
+    RECONNECT_INITIAL_DELAY_S,
     REMOTE_COMMANDS,
     LumagenClient,
     LumagenState,
@@ -758,27 +761,63 @@ class TestQueryConfig:
 
 
 class _Writer:
-    def __init__(self) -> None:
+    def __init__(self, *, fail_write: bool = False) -> None:
         self.buf = b""
+        self.fail_write = fail_write
+        self.closed = False
+        self.waited_closed = False
 
     def write(self, data: bytes) -> None:
+        if self.fail_write:
+            raise OSError("broken pipe")
         self.buf += data
 
     async def drain(self) -> None:
         return None
 
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.waited_closed = True
+
+
+class _FakeBridge:
+    """In-process loopback TCP server standing in for the USR serial bridge."""
+
+    def __init__(
+        self,
+        handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], object],
+    ) -> None:
+        self._handler = handler
+        self._server: asyncio.Server | None = None
+        self.port = 0
+
+    async def __aenter__(self) -> _FakeBridge:
+        self._server = await asyncio.start_server(self._handler, "127.0.0.1", 0)
+        sock = self._server.sockets[0]
+        self.port = sock.getsockname()[1]
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        assert self._server is not None
+        self._server.close()
+        await self._server.wait_closed()
+
 
 class TestPowerSession:
+    def test_boot_hold_is_removed(self):
+        assert not hasattr(client_mod, "BOOT_HOLD_S")
+        assert HANDSHAKE_TIMEOUT_S > 0
+        assert RECONNECT_INITIAL_DELAY_S >= 2.0
+
     @pytest.mark.anyio
     async def test_power_commands_raise_when_disconnected(self):
         client = _make_client()
         with pytest.raises(ConnectionError):
             await client.power_on()
-        assert client._hold_goal is True
-        client._writer = None
         with pytest.raises(ConnectionError):
             await client.power_off()
-        assert client._hold_goal is False
 
     @pytest.mark.anyio
     async def test_power_commands_send_the_remote_bytes(self):
@@ -788,24 +827,255 @@ class TestPowerSession:
         await client.power_on()
         await client.power_off()
         assert writer.buf == b"%$"
-        assert client._hold_goal is False
-        assert client._boot_until > time.monotonic()
 
-    def test_missed_probe_holds_during_power_change(self):
-        client = _make_client()
-        client._boot_until = time.monotonic() + BOOT_HOLD_S
-        assert client._missed_probe_reconnects() is False
-        client._boot_until = 0.0
-        assert client._missed_probe_reconnects() is True
+    @pytest.mark.anyio
+    async def test_silent_bridge_stays_unavailable_and_logs_handshake_timeout(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.WARNING, logger="custom_components.lumagen.client")
+        seen: list[bytes] = []
+        closed = asyncio.Event()
 
-    def test_hold_clears_only_when_power_matches_the_goal(self):
+        async def _silent(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                data = await reader.read(64)
+                seen.append(data)
+                await reader.read(64)
+            finally:
+                closed.set()
+                writer.close()
+                await writer.wait_closed()
+
+        async with _FakeBridge(_silent) as bridge:
+            client = LumagenClient("127.0.0.1", bridge.port)
+            client._handshake_timeout = 0.08
+            await client.connect()
+            try:
+                assert client.state.connected is False
+                assert client.state.power is None
+                assert seen == [b"ZQS02"]
+                await asyncio.wait_for(closed.wait(), timeout=1.0)
+                assert any(
+                    "Handshake timeout" in record.message for record in caplog.records
+                )
+            finally:
+                await client.disconnect()
+
+    @pytest.mark.anyio
+    async def test_s02_reply_moves_from_unavailable_to_off_or_on(self):
+        cases = ((b"ZQS02!S02,0\r\n", False), (b"ZQS02!S02,1\r\n", True))
+        for reply, expected in cases:
+
+            async def _answer(
+                reader: asyncio.StreamReader,
+                writer: asyncio.StreamWriter,
+                payload: bytes = reply,
+            ) -> None:
+                try:
+                    req = await reader.read(64)
+                    if b"ZQS02" in req:
+                        writer.write(payload)
+                        await writer.drain()
+                    await reader.read(64)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            async with _FakeBridge(_answer) as bridge:
+                client = LumagenClient("127.0.0.1", bridge.port)
+                client._handshake_timeout = 0.5
+                transitions: list[bool] = []
+                await client.connect(on_connection_changed=transitions.append)
+                try:
+                    assert client.state.connected is True
+                    assert client.state.power is expected
+                    assert transitions == [True]
+                finally:
+                    await client.disconnect()
+
+    @pytest.mark.anyio
+    async def test_echo_only_traffic_does_not_hold_unknown_or_advance_keepalive(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.WARNING, logger="custom_components.lumagen.client")
+
+        async def _echo_only(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                data = await reader.read(64)
+                if data:
+                    writer.write(data + b"\r\n")
+                    await writer.drain()
+                await reader.read(64)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with _FakeBridge(_echo_only) as bridge:
+            client = LumagenClient("127.0.0.1", bridge.port)
+            client._handshake_timeout = 0.08
+            await client.connect()
+            try:
+                assert client.state.connected is False
+                assert client.state.power is None
+                assert client._last_recv == 0.0
+                assert any(
+                    "Handshake timeout" in record.message for record in caplog.records
+                )
+            finally:
+                await client.disconnect()
+
+        # Echo-only during an active session must not advance _last_recv
+        # so keepalive still times out and logs keepalive timeout.
+        caplog.clear()
+        disconnected = asyncio.Event()
+        disconnect_calls = 0
+
+        async def _echo_after_s02(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                req = await reader.read(64)
+                if b"ZQS02" in req:
+                    writer.write(b"ZQS02!S02,0\r\n")
+                    await writer.drain()
+                # Answer keepalive probe with echo-only and stray bytes
+                probe = await reader.read(64)
+                if probe:
+                    writer.write(b"ZQS02\r\nstray noise\r\n")
+                    await writer.drain()
+                await reader.read(64)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with _FakeBridge(_echo_after_s02) as bridge:
+            client = LumagenClient("127.0.0.1", bridge.port)
+            client._handshake_timeout = 0.5
+            client._keepalive_interval = 0.04
+            client._keepalive_probe_timeout = 0.06
+            client._reconnect_initial_delay = 5.0
+            orig_disconnect = client._on_disconnect
+
+            async def _spy_disconnect(
+                reason: str = "disconnected", *, conn_id: int | None = None
+            ) -> None:
+                nonlocal disconnect_calls
+                disconnect_calls += 1
+                await orig_disconnect(reason, conn_id=conn_id)
+                disconnected.set()
+
+            client._on_disconnect = _spy_disconnect  # type: ignore[method-assign]
+            await client.connect()
+            try:
+                assert client.state.connected is True
+                assert client.state.power is False
+                await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+                await asyncio.sleep(0.05)
+                assert disconnect_calls == 1
+                assert client.state.connected is False
+                assert client.state.power is None
+                assert any(
+                    "keepalive timeout" in record.message.lower()
+                    for record in caplog.records
+                )
+            finally:
+                await client.disconnect()
+
+    @pytest.mark.anyio
+    async def test_tcp_eof_disconnects_once_and_retries_after_delay(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.WARNING, logger="custom_components.lumagen.client")
+        attempts: list[float] = []
+        drop_first = asyncio.Event()
+        reconnected = asyncio.Event()
+
+        async def _flaky(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            attempts.append(time.monotonic())
+            attempt = len(attempts)
+            try:
+                req = await reader.read(64)
+                if b"ZQS02" in req:
+                    if attempt == 1:
+                        writer.write(b"ZQS02!S02,0\r\n")
+                        await writer.drain()
+                        await drop_first.wait()
+                        return
+                    if attempt == 2:
+                        # Silent bridge on first retry -> handshake timeout
+                        await reader.read(64)
+                        return
+                    writer.write(b"ZQS02!S02,0\r\n")
+                    await writer.drain()
+                    reconnected.set()
+                await reader.read(64)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with _FakeBridge(_flaky) as bridge:
+            client = LumagenClient("127.0.0.1", bridge.port)
+            client._handshake_timeout = 0.08
+            client._reconnect_initial_delay = 0.08
+            client._reconnect_max_delay = 0.2
+            disconnect_calls = 0
+            orig_disconnect = client._on_disconnect
+
+            async def _spy_disconnect(
+                reason: str = "disconnected", *, conn_id: int | None = None
+            ) -> None:
+                nonlocal disconnect_calls
+                disconnect_calls += 1
+                await orig_disconnect(reason, conn_id=conn_id)
+
+            client._on_disconnect = _spy_disconnect  # type: ignore[method-assign]
+            await client.connect()
+            try:
+                assert client.state.connected is True
+                assert client.state.power is False
+                drop_first.set()
+                await asyncio.wait_for(reconnected.wait(), timeout=2.0)
+                await client.wait_for(lambda s: s.connected, timeout=1.0)
+                assert disconnect_calls == 1
+                assert len(attempts) == 3
+                assert attempts[1] - attempts[0] >= 0.06
+                assert client.state.connected is True
+                assert client.state.power is False
+                assert any("TCP EOF" in record.message for record in caplog.records)
+                assert any(
+                    "Handshake timeout" in record.message for record in caplog.records
+                )
+            finally:
+                await client.disconnect()
+
+    @pytest.mark.anyio
+    async def test_write_error_logs_and_disconnects_once(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        caplog.set_level(logging.WARNING, logger="custom_components.lumagen.client")
         client = _make_client()
-        client._hold_for_power(False)
-        client._last_power = True
+        writer = _Writer(fail_write=True)
+        client._running = True
+        client._writer = writer  # type: ignore[assignment]
+        client.state.connected = True
         client.state.power = True
-        client._notify_listeners()
-        assert client._hold_goal is False
-        client.state.power = False
-        client._notify_listeners()
-        assert client._hold_goal is None
-        assert client._boot_until == 0.0
+        client._reconnect_initial_delay = 5.0
+
+        with pytest.raises(OSError, match="broken pipe"):
+            await client.power_off()
+        try:
+            assert writer.closed is True
+            assert writer.waited_closed is True
+            assert client.state.connected is False
+            assert client.state.power is None
+            assert any(
+                "write error" in record.message.lower() for record in caplog.records
+            )
+        finally:
+            await client.disconnect()
